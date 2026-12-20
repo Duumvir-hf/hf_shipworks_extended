@@ -1,0 +1,19 @@
+[package]
+name = "hf-shipworks-extended"
+version = "0.1.0"
+edition = "2021"
+description = "HighFleet (Steam 1.163): adds parts to the shipworks palettes from Modloader/config/Shipworks.json."
+license = "MIT"
+repository = "https://github.com/Duumvir-hf/hf_shipworks_extended"
+
+[lib]
+name = "hf_shipworks_extended"
+crate-type = ["cdylib"]
+
+[dependencies]
+highfleet-mod-api = { git = "https://github.com/logdot/Highfleet-Modloader.git", tag = "v4.0.0" }
+log = "0.4.28"
+patchy = { package = "patchy-rs", git = "https://github.com/logdot/patchy-rs.git", tag = "v0.1.0" }
+serde = { version = "1.0.221", features = ["derive"] }
+serde_json = "1.0.144"
+windows-sys = { version = "0.61", features = ["Win32_System_LibraryLoader"] }
