@@ -1,4 +1,5 @@
-//! `Modloader/config/Shipworks.json` — the part lists for the 14 shipworks palettes.
+//! `Modloader/config/Shipworks.json` — the part lists for the 14 shipworks palettes and the
+//! custom palette menus.
 //!
 //! The schema matches the C++ ShipworksExtended mod:
 //!
@@ -8,13 +9,44 @@
 //! - Clearing a palette's vanilla parts replaces that palette with a new node containing only the
 //!   configured list.
 //! - Every palette list is an array of `m_oid` strings; an unknown id is logged and skipped.
+//! - `CustomMenus` is an array of `{ "Button": "<oid>", "Parts": ["<oid>", ...] }` entries that add
+//!   a palette button opening a configured part list.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::Deserialize;
 use serde_json::Value;
 
 pub(crate) const PATH: &str = "Modloader/config/Shipworks.json";
+
+/// The 14 palette buttons the game hardcodes in `BottomMenu_` and `ClickFunc`. A custom menu
+/// cannot reuse one of these names without overriding vanilla, which this mod does not do.
+const VANILLA_BUTTONS: [&str; 14] = [
+    "ITEM_HULL",
+    "ITEM_ARMOR",
+    "ITEM_FUEL",
+    "ITEM_AMMO",
+    "ITEM_LEG",
+    "ITEM_ENGINES",
+    "ITEM_GUNS",
+    "ITEM_SENSORS",
+    "ITEM_EXPENDABLES",
+    "ITEM_CRAFTS",
+    "ITEM_DEFENCE",
+    "ITEM_GENERATORS",
+    "ITEM_QUARTERS",
+    "ITEM_EMERGENCY",
+];
+
+/// One validated `CustomMenus` entry.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CustomMenu {
+    /// Existing part/item oid reused as the palette button (its icon, label and sort position
+    /// come from its own stats).
+    pub button: String,
+    /// Parts offered by the flyout, in order.
+    pub parts: Vec<String>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
@@ -81,7 +113,7 @@ pub(crate) struct Config {
     #[serde(rename = "Emergency")]
     pub emergency: Vec<String>,
 
-    /// Accepted from the C++ mod's configs and ignored in this build.
+    /// Validated by [`Config::custom_menus`] so one bad entry does not discard the others.
     #[serde(rename = "CustomMenus")]
     pub custom_menus: Option<Value>,
     /// Accepted from the C++ mod's configs and ignored in this build.
@@ -144,14 +176,90 @@ impl Config {
         for key in self.unknown.keys() {
             warnings.push(format!("unknown setting \"{key}\""));
         }
-        if self.custom_menus.as_ref().is_some_and(not_empty) {
-            warnings.push("\"CustomMenus\" is not supported in this build; ignored".to_owned());
-        }
         if self.hooks.as_ref().is_some_and(not_empty) {
             warnings.push("\"Hooks\" is not supported in this build; ignored".to_owned());
         }
 
         warnings
+    }
+
+    /// Validates `CustomMenus`, returning the usable menus and one warning per skipped entry.
+    ///
+    /// A bad entry is skipped without discarding the entries around it, matching the C++ mod.
+    pub(crate) fn custom_menus(&self) -> (Vec<CustomMenu>, Vec<String>) {
+        let mut menus = Vec::new();
+        let mut warnings = Vec::new();
+
+        let Some(value) = &self.custom_menus else {
+            return (menus, warnings);
+        };
+        let Value::Array(entries) = value else {
+            warnings.push("\"CustomMenus\" must be an array; ignored".to_owned());
+            return (menus, warnings);
+        };
+
+        let mut seen = HashSet::new();
+        for entry in entries {
+            let Some(object) = entry.as_object() else {
+                warnings.push(
+                    "\"CustomMenus\" contains something that is not an object; skipped".to_owned(),
+                );
+                continue;
+            };
+
+            let button = match object.get("Button").and_then(Value::as_str) {
+                Some(button) if !button.is_empty() => button,
+                _ => {
+                    warnings.push("a custom menu has no \"Button\" part id; skipped".to_owned());
+                    continue;
+                }
+            };
+            if VANILLA_BUTTONS.contains(&button) {
+                warnings.push(format!(
+                    "custom menu \"{button}\" uses a vanilla palette button; skipped"
+                ));
+                continue;
+            }
+            if !seen.insert(button.to_owned()) {
+                warnings.push(format!(
+                    "custom menu \"{button}\" is listed more than once; the later entry was skipped"
+                ));
+                continue;
+            }
+
+            let mut parts = Vec::new();
+            match object.get("Parts") {
+                None => {}
+                Some(Value::Array(items)) => {
+                    for part in items {
+                        match part.as_str() {
+                            Some(oid) => parts.push(oid.to_owned()),
+                            None => warnings.push(format!(
+                                "the \"Parts\" of custom menu \"{button}\" contain something that \
+                                 is not a part id; skipped"
+                            )),
+                        }
+                    }
+                }
+                Some(_) => {
+                    warnings.push(format!(
+                        "the \"Parts\" of custom menu \"{button}\" must be an array; menu skipped"
+                    ));
+                    continue;
+                }
+            }
+            if parts.is_empty() {
+                warnings.push(format!("custom menu \"{button}\" has no parts; skipped"));
+                continue;
+            }
+
+            menus.push(CustomMenu {
+                button: button.to_owned(),
+                parts,
+            });
+        }
+
+        (menus, warnings)
     }
 }
 
@@ -187,6 +295,9 @@ mod tests {
             assert!(!config.palette_keeps_vanilla(index), "palette {index}");
             assert!(config.palette_parts(index).is_empty(), "palette {index}");
         }
+        let (menus, warnings) = config.custom_menus();
+        assert!(menus.is_empty());
+        assert!(warnings.is_empty());
     }
 
     #[test]
@@ -260,7 +371,6 @@ mod tests {
                 "LoadVanilla": true,
                 "Hulls": ["MDL_EXTRA"],
                 "Typo": 1,
-                "CustomMenus": [{"Button": "ITEM_HULL"}],
                 "Hooks": {"PartMenu": true}
             }"#,
         )
@@ -269,14 +379,54 @@ mod tests {
         assert_eq!(config.hulls, ["MDL_EXTRA"]);
         let warnings = config.warnings();
         assert!(warnings.iter().any(|line| line.contains("Typo")));
-        assert!(warnings.iter().any(|line| line.contains("CustomMenus")));
         assert!(warnings.iter().any(|line| line.contains("Hooks")));
     }
 
     #[test]
-    fn empty_legacy_sections_produce_no_warnings() {
-        let config: Config = serde_json::from_str(r#"{"CustomMenus": [], "Hooks": {}}"#).unwrap();
+    fn custom_menus_parse_and_keep_valid_entries() {
+        let config: Config = serde_json::from_str(
+            r#"{
+                "CustomMenus": [
+                    { "Button": "ITEM_PAPERS", "Parts": ["MDL_QUARTERS_01", "MDL_GENERATOR_01"] },
+                    { "Button": "ITEM_HULL", "Parts": ["MDL_QUARTERS_01"] },
+                    { "Button": "ITEM_PAPERS", "Parts": ["MDL_QUARTERS_02"] },
+                    { "Button": "ITEM_EMPTY", "Parts": [] },
+                    { "Button": "ITEM_BAD", "Parts": ["MDL_QUARTERS_01", 7] },
+                    { "Parts": ["MDL_QUARTERS_01"] },
+                    "not an object"
+                ]
+            }"#,
+        )
+        .unwrap();
 
-        assert!(config.warnings().is_empty());
+        let (menus, warnings) = config.custom_menus();
+        assert_eq!(
+            menus,
+            vec![
+                CustomMenu {
+                    button: "ITEM_PAPERS".to_owned(),
+                    parts: vec!["MDL_QUARTERS_01".to_owned(), "MDL_GENERATOR_01".to_owned()],
+                },
+                CustomMenu {
+                    button: "ITEM_BAD".to_owned(),
+                    parts: vec!["MDL_QUARTERS_01".to_owned()],
+                },
+            ]
+        );
+        assert_eq!(warnings.len(), 6);
+        assert!(warnings.iter().any(|line| line.contains("ITEM_HULL")));
+        assert!(warnings.iter().any(|line| line.contains("more than once")));
+        assert!(warnings.iter().any(|line| line.contains("no parts")));
+    }
+
+    #[test]
+    fn a_non_array_custom_menus_value_is_warned_and_ignored() {
+        let config: Config = serde_json::from_str(r#"{"CustomMenus": {}}"#).unwrap();
+
+        let (menus, warnings) = config.custom_menus();
+        assert!(menus.is_empty());
+        assert!(warnings
+            .iter()
+            .any(|line| line.contains("must be an array")));
     }
 }

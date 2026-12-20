@@ -1,19 +1,24 @@
 //! HighFleet Steam 1.163 - **shipworks extended**.
 //!
 //! Lets the constructor screen's 14 part palettes be extended or replaced from
-//! `Modloader/config/Shipworks.json`.
+//! `Modloader/config/Shipworks.json`, and adds custom palette menus from the same file.
 //!
 //! The game's own `DefineEditorParts` still builds the vanilla palettes. The mod hooks the four
 //! `call DefineEditorParts` sites and, for the constructor screen only, appends the configured
 //! parts to each palette that keeps its vanilla parts, or replaces a palette with a fresh node
-//! when its vanilla flag is off. The config is re-read on every shipworks entry, as in the C++
-//! mod, so edits apply the next time the screen is opened.
+//! when its vanilla flag is off. Custom menus are built as private nodes and injected as palette
+//! buttons into the in-memory constructor library; hover and click are wrapped at the
+//! `BottomMenu_`/`ClickFunc` call sites, and the palette row is widened past its default cell
+//! count. The config is re-read on every shipworks entry.
 
 highfleet_mod_api::export_logger!();
 
 mod config;
 mod game;
+mod gui_hooks;
+mod menus;
 mod palettes;
+mod row;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,10 +37,13 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// Reads `Shipworks.json` and applies it to the palettes the game just built.
 unsafe fn apply_configured_parts() {
+    row::reset();
+
     let config = match config::load() {
         Ok(config) => config,
         Err(error) => {
             log::error!("hf_shipworks_extended: {error}; leaving the game's palettes untouched");
+            menus::clear();
             return;
         }
     };
@@ -43,9 +51,14 @@ unsafe fn apply_configured_parts() {
     for warning in config.warnings() {
         log::warn!("hf_shipworks_extended: {warning}");
     }
+    let (custom_menus, menu_warnings) = config.custom_menus();
+    for warning in menu_warnings {
+        log::warn!("hf_shipworks_extended: {warning}");
+    }
 
     for (index, palette) in palettes::ALL.iter().enumerate() {
         let node = if config.palette_keeps_vanilla(index) {
+            // SAFETY: `slot` is one of the 14 fixed palette globals.
             unsafe { game::palette_node(palette.slot) }
         } else {
             log::info!(
@@ -67,7 +80,7 @@ unsafe fn apply_configured_parts() {
         for oid in config.palette_parts(index) {
             // SAFETY: both the node and ALL_PARTS are live while DefineEditorParts runs.
             match unsafe { game::define_part_in(node, oid) } {
-                Ok(()) => log::info!(
+                Ok(_) => log::info!(
                     "hf_shipworks_extended: added \"{oid}\" to {} ({})",
                     palette.node_name,
                     palette.json_key
@@ -80,6 +93,9 @@ unsafe fn apply_configured_parts() {
             }
         }
     }
+
+    // The constructor library is loaded and the private menu nodes are ours to build.
+    menus::rebuild(&custom_menus);
 }
 
 /// Replaces a `call DefineEditorParts`: runs the game's own build first, then applies the config
@@ -91,7 +107,7 @@ unsafe extern "C" fn on_define_editor_parts() {
 
     let guarded = catch_unwind(AssertUnwindSafe(|| {
         if game::is_constructor_mode() {
-            // SAFETY: the palettes were just built by DefineEditorParts on the game thread.
+            // SAFETY: the palettes and constructor library are live on the game thread.
             unsafe { apply_configured_parts() };
         }
     }));
@@ -116,35 +132,39 @@ fn call_resolves_to(site: usize, target: usize) -> bool {
     destination == target as i64
 }
 
-/// Waits for the executable to finish unpacking, so the call sites hold the expected `call`
-/// instructions before they are replaced. The packed Steam build decodes itself during loader
-/// start; this is the same short retry window the other mods use.
+/// Waits for the executable to finish unpacking, so the hook sites hold the expected bytes
+/// before they are replaced. The packed Steam build decodes itself during loader start; this is
+/// the same short retry window the other mods use.
 fn wait_for_call_sites() -> Result<(), String> {
+    let all_ready = || {
+        menus::bottom_menu_ready()
+            && game::DEFINE_EDITOR_PARTS_CALLS
+                .iter()
+                .all(|&site| call_resolves_to(site, game::DEFINE_EDITOR_PARTS))
+    };
+
     for attempt in 0..=20 {
-        if game::DEFINE_EDITOR_PARTS_CALLS
-            .iter()
-            .all(|&site| call_resolves_to(site, game::DEFINE_EDITOR_PARTS))
-        {
+        if all_ready() {
             if attempt > 0 {
-                log::info!(
-                    "hf_shipworks_extended: DefineEditorParts call sites decoded after {attempt} \
-                     retr(ies)"
-                );
+                log::info!("hf_shipworks_extended: hook sites decoded after {attempt} retr(ies)");
             }
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
 
-    let bad = game::DEFINE_EDITOR_PARTS_CALLS
-        .iter()
-        .copied()
-        .find(|&site| !call_resolves_to(site, game::DEFINE_EDITOR_PARTS))
-        .unwrap_or(0);
+    for &site in &game::DEFINE_EDITOR_PARTS_CALLS {
+        if !call_resolves_to(site, game::DEFINE_EDITOR_PARTS) {
+            return Err(format!(
+                "the call at {site:#x} does not resolve to DefineEditorParts {:#x}; this is not \
+                 the Steam 1.163 image",
+                game::DEFINE_EDITOR_PARTS
+            ));
+        }
+    }
     Err(format!(
-        "the call at {bad:#x} does not resolve to DefineEditorParts {:#x}; this is not the Steam \
-         1.163 image",
-        game::DEFINE_EDITOR_PARTS
+        "the entry bytes at BottomMenu_ {:#x} do not match the Steam 1.163 image",
+        game::BOTTOM_MENU
     ))
 }
 
@@ -214,6 +234,8 @@ unsafe extern "C" fn init() -> bool {
     }
 
     let mut session = PatchSession::new();
+
+    // Palette loader: run the game's own DefineEditorParts, then apply the config.
     for &site in &game::DEFINE_EDITOR_PARTS_CALLS {
         // SAFETY: each site is verified above to be the five-byte `call DefineEditorParts`.
         match unsafe {
@@ -228,20 +250,78 @@ unsafe extern "C" fn init() -> bool {
             Ok(_) => {}
             Err(error) => {
                 log::error!(
-                    "hf_shipworks_extended: could not prepare the hook at {site:#x}: {error}"
+                    "hf_shipworks_extended: could not prepare the palette hook at {site:#x}: \
+                     {error}"
                 );
                 return false;
             }
         }
     }
 
-    // SAFETY: all call sites were verified above and the session installs them as one batch.
+    // Custom menus: hover flyout on the BottomMenu_ entry.
+    if let Err(error) = menus::prepare_hover_hook(&mut session) {
+        log::error!("hf_shipworks_extended: {error}");
+        return false;
+    }
+
+    // Custom menus: click guard. Prefer the shared GUI hook protocol adapted from mxtrnhf's CCU
+    // branch when nothing else owns those seams; otherwise wrap the call site in HandleClick.
+    let shared_owner = match gui_hooks::existing_owner() {
+        Ok(owner) => owner,
+        Err(error) => {
+            log::warn!("hf_shipworks_extended: {error}; using the HandleClick call site");
+            None
+        }
+    };
+    let becomes_owner = shared_owner.is_none() && gui_hooks::seams_are_pristine();
+    if becomes_owner {
+        if let Err(error) = gui_hooks::stage(&mut session) {
+            log::error!("hf_shipworks_extended: {error}");
+            return false;
+        }
+    } else if let Err(error) = menus::prepare_click_fallback_hook(&mut session) {
+        log::error!("hf_shipworks_extended: {error}");
+        return false;
+    }
+
+    // Palette row widening: the ObjectList layout virtual is a plain data pointer in the vtable.
+    let layout_hook = (row::detour_layout as *const () as usize).to_le_bytes();
+    // SAFETY: `LAYOUT_SLOT` is the live vtable slot that normally holds `LAYOUT_ORIGINAL`.
+    match unsafe { session.overwrite(row::LAYOUT_SLOT, &layout_hook) } {
+        Ok(_) => {}
+        Err(error) => {
+            log::error!(
+                "hf_shipworks_extended: could not prepare the row layout hook at {:#x}: {error}",
+                row::LAYOUT_SLOT
+            );
+            return false;
+        }
+    }
+
+    // SAFETY: every site was verified above and the session installs them as one batch.
     match unsafe { session.install_permanently() } {
         Ok(()) => {
             INSTALLED.store(true, Ordering::Relaxed);
+            if becomes_owner {
+                gui_hooks::mark_owner();
+                log::info!(
+                    "hf_shipworks_extended: shared GUI host installed ClickFunc and \
+                     SomethingInputTask; click guard runs in the shared dispatcher"
+                );
+            } else if shared_owner.is_some() {
+                log::info!(
+                    "hf_shipworks_extended: shared GUI host already present; click guard uses the \
+                     HandleClick call site"
+                );
+            } else {
+                log::info!(
+                    "hf_shipworks_extended: ClickFunc entry is already hooked; click guard uses \
+                     the HandleClick call site"
+                );
+            }
             log::info!(
-                "hf_shipworks_extended: hooked {} DefineEditorParts call site(s); part lists come \
-                 from {}",
+                "hf_shipworks_extended: installed: {} DefineEditorParts call site(s), hover, \
+                 click, and row layout; part lists and custom menus come from {}",
                 game::DEFINE_EDITOR_PARTS_CALLS.len(),
                 config::PATH
             );

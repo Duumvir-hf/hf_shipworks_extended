@@ -55,5 +55,8 @@
 	"LoadVanillaEmergency": true,
 	"Emergency": [
 
+	],
+	"CustomMenus": [
+
 	]
 }

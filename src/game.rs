@@ -1,4 +1,4 @@
-//! The handful of game addresses and wrappers the part loader needs.
+//! The handful of game addresses and wrappers the part loader and custom menus need.
 //!
 //! All addresses are RVAs in the Steam 1.163 executable (image base `0x140000000`).
 //! The definitions of the 14 palettes themselves come from `palettes.rs`.
@@ -16,8 +16,22 @@ pub(crate) const DEFINE_EDITOR_PARTS_CALLS: [usize; 4] =
 /// `LOAD_CONSTRUCTOR_OR_EDITOR`: non-zero while the constructor screen is being built.
 const LOAD_CONSTRUCTOR_OR_EDITOR: usize = 0x1_403e_f36a;
 
+/// `PARTS_CONSTRUCTOR_SERIA`: the constructor row's library node global.
+const CONSTRUCTOR_LIBRARY: usize = 0x1_403e_f4f8;
+
 /// Global holding the `Node*` of `ALL_PARTS` (the campaign copy of `parts.seria`).
 const ALL_PARTS_GLOBAL: usize = 0x1_43a_139f0;
+
+/// `BottomMenu_(hovered element, hovered body) -> bool` (the hover flyout).
+pub(crate) const BOTTOM_MENU: usize = 0x1_4020_d820;
+
+/// `ClickFunc(context, gui, button, value)` (contains the 14-name palette guard).
+pub(crate) const CLICK_FUNC: usize = 0x1_4012_f120;
+/// The `call ClickFunc` in `HandleClick`.
+pub(crate) const CLICK_CALL_SITE: usize = 0x1_4012_d168;
+
+/// `EditorLibraryHull`; the palette slot temporarily repointed for a custom flyout.
+pub(crate) const HULL_SLOT: usize = 0x1_403b_d400;
 
 const NEW: usize = 0x1_4033_4094;
 const NODE_CONSTRUCTOR: usize = 0x1_4027_f200;
@@ -31,9 +45,19 @@ const NODE_NAME_OFFSET: usize = 0xC8;
 const LINK_BEFORE_SLOT: usize = 8;
 /// `Node` vtable slot of the destructor.
 const DESTROY_VTABLE_OFFSET: usize = 0x48;
+/// `Node` child list sentinel pointer.
+const CHILD_LIST_OFFSET: usize = 0x100;
+/// Child-list entry payload (the body pointer).
+const CHILD_PAYLOAD_OFFSET: usize = 0x10;
 /// Per-part stock count inside a cloned body.
 const COUNT_OFFSET: usize = 0x7a8;
 const UNLIMITED: i32 = 999;
+
+/// Body `m_oid` layout (`EscadraName`): inline buffer, length and capacity.
+const OID_OFFSET: usize = 0x190;
+const OID_LENGTH_OFFSET: usize = 0x1a0;
+const OID_CAPACITY_OFFSET: usize = 0x1a8;
+const INLINE_CAPACITY: u64 = 16;
 
 type NewFn = unsafe extern "system" fn(usize) -> *mut c_void;
 type NodeConstructorFn = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
@@ -61,8 +85,14 @@ pub(crate) unsafe fn palette_node(slot: usize) -> *mut c_void {
     unsafe { *(slot as *const *mut c_void) }
 }
 
+/// The `Node*` of `PARTS_CONSTRUCTOR_SERIA` (the constructed row's source library).
+pub(crate) unsafe fn constructor_library_node() -> *mut c_void {
+    // SAFETY: fixed global in the game's data section.
+    unsafe { *(CONSTRUCTOR_LIBRARY as *const *mut c_void) }
+}
+
 /// Destroys a node through its vtable destructor, the same way the game does.
-unsafe fn destroy_node(node: *mut c_void) {
+pub(crate) unsafe fn destroy_node(node: *mut c_void) {
     if node.is_null() {
         return;
     }
@@ -76,7 +106,7 @@ unsafe fn destroy_node(node: *mut c_void) {
 }
 
 /// Allocates an empty library node with the game's own constructor and stores its name.
-fn create_library_node(name: &str) -> *mut c_void {
+pub(crate) unsafe fn create_library_node(name: &str) -> *mut c_void {
     let new_fn: NewFn = unsafe { std::mem::transmute(NEW) };
     let raw = unsafe { new_fn(NODE_SIZE) };
     if raw.is_null() {
@@ -106,7 +136,7 @@ fn create_library_node(name: &str) -> *mut c_void {
 /// whole palette. The old node is destroyed through its vtable and the new one is published
 /// through the game's `SetLink`, so the palette slot and its smart-ref link stay consistent.
 pub(crate) unsafe fn replace_palette_node(slot: usize, name: &str) -> *mut c_void {
-    let node = create_library_node(name);
+    let node = unsafe { create_library_node(name) };
     if node.is_null() {
         return ptr::null_mut();
     }
@@ -123,9 +153,12 @@ pub(crate) unsafe fn replace_palette_node(slot: usize, name: &str) -> *mut c_voi
 
 /// Clones one part out of `ALL_PARTS` into `library` with unlimited stock.
 ///
-/// Returns `Err` when the part id is empty, unknown, or the library is not loaded, so a bad
-/// config entry is a logged skip and not a crash.
-pub(crate) unsafe fn define_part_in(library: *mut c_void, oid: &str) -> Result<(), String> {
+/// Returns the clone, or `Err` when the part id is empty, unknown, or the library is not loaded,
+/// so a bad config entry is a logged skip and not a crash.
+pub(crate) unsafe fn define_part_in(
+    library: *mut c_void,
+    oid: &str,
+) -> Result<*mut c_void, String> {
     if library.is_null() {
         return Err("the palette node is null".to_owned());
     }
@@ -147,7 +180,133 @@ pub(crate) unsafe fn define_part_in(library: *mut c_void, oid: &str) -> Result<(
     unsafe {
         *((clone as *mut u8).add(COUNT_OFFSET) as *mut i32) = UNLIMITED;
     }
-    Ok(())
+    Ok(clone)
+}
+
+/// The bodies currently in the constructor row's library node.
+pub(crate) unsafe fn constructor_children() -> Vec<*mut c_void> {
+    let node = unsafe { constructor_library_node() };
+    if node.is_null() {
+        return Vec::new();
+    }
+
+    // SAFETY: Node+0x100 holds the sentinel pointer of the child list; each entry's first field
+    // is the next pointer and +0x10 is the payload (body) pointer.
+    let sentinel = unsafe { *((node as *const u8).add(CHILD_LIST_OFFSET) as *const *mut c_void) };
+    let mut children = Vec::new();
+    if sentinel.is_null() {
+        return children;
+    }
+
+    let mut entry = unsafe { *(sentinel as *const *mut c_void) };
+    while !entry.is_null() && entry != sentinel && children.len() < 256 {
+        let payload =
+            unsafe { *((entry as *const u8).add(CHILD_PAYLOAD_OFFSET) as *const *mut c_void) };
+        if !payload.is_null() {
+            children.push(payload);
+        }
+        entry = unsafe { *(entry as *const *mut c_void) };
+    }
+    children
+}
+
+struct NameParts {
+    text: *mut u8,
+    length: *mut u64,
+    capacity: u64,
+}
+
+/// Reads a body's `m_oid` (`EscadraName`) header.
+unsafe fn name_parts(body: *mut c_void) -> Option<NameParts> {
+    if body.is_null() {
+        return None;
+    }
+
+    let base = body as *mut u8;
+    // SAFETY: `body` is a live game Body; the oid fields are at the fixed offsets below.
+    let capacity = unsafe { *(base.add(OID_CAPACITY_OFFSET) as *const u64) };
+    // SAFETY: same Body header.
+    let text = if capacity < INLINE_CAPACITY {
+        unsafe { base.add(OID_OFFSET) }
+    } else {
+        // SAFETY: capacity >= 16 means the inline slot holds a heap pointer.
+        unsafe { *(base.add(OID_OFFSET) as *const *mut u8) }
+    };
+    if text.is_null() {
+        return None;
+    }
+    // SAFETY: the length field sits right after the inline buffer.
+    let length = unsafe { base.add(OID_LENGTH_OFFSET) as *mut u64 };
+    Some(NameParts {
+        text,
+        length,
+        capacity,
+    })
+}
+
+/// Reads a body's `m_oid` as text, or `None` when the header is unusable.
+pub(crate) unsafe fn oid_of(body: *mut c_void) -> Option<String> {
+    let parts = unsafe { name_parts(body) }?;
+    // SAFETY: `parts.length` is inside the live Body.
+    let length = unsafe { *parts.length };
+    if length > 512 || parts.capacity < length {
+        return None;
+    }
+    if length == 0 {
+        return Some(String::new());
+    }
+    // SAFETY: the text buffer holds at least `length` readable bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(parts.text, length as usize) };
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// A body oid renamed to `ITEM_HULL` for the duration of one call.
+pub(crate) struct SavedOid {
+    text: usize,
+    length: usize,
+    saved_length: u64,
+    saved: [u8; 16],
+    size: usize,
+}
+
+const VANILLA_KEY: &[u8] = b"ITEM_HULL";
+
+/// Renames `body`'s oid to `ITEM_HULL`, saving what was overwritten. Returns `None` when the
+/// body's name buffer cannot hold the key.
+pub(crate) unsafe fn rename_oid_to_hull(body: *mut c_void) -> Option<SavedOid> {
+    let parts = unsafe { name_parts(body) }?;
+    let size = VANILLA_KEY.len() + 1;
+    if parts.capacity < size as u64 {
+        return None;
+    }
+
+    // SAFETY: the name buffer holds at least `size` bytes.
+    let saved_length = unsafe { *parts.length };
+    let mut saved = [0u8; 16];
+    // SAFETY: both ranges are valid for `size` bytes.
+    unsafe {
+        ptr::copy_nonoverlapping(parts.text, saved.as_mut_ptr(), size);
+        ptr::copy_nonoverlapping(VANILLA_KEY.as_ptr(), parts.text, VANILLA_KEY.len());
+        *parts.text.add(VANILLA_KEY.len()) = 0;
+        *parts.length = VANILLA_KEY.len() as u64;
+    }
+
+    Some(SavedOid {
+        text: parts.text as usize,
+        length: parts.length as usize,
+        saved_length,
+        saved,
+        size,
+    })
+}
+
+/// Restores an oid saved by [`rename_oid_to_hull`].
+pub(crate) unsafe fn restore_oid(saved: SavedOid) {
+    // SAFETY: the addresses were live when saved and the body is still alive.
+    unsafe {
+        ptr::copy_nonoverlapping(saved.saved.as_ptr(), saved.text as *mut u8, saved.size);
+        *(saved.length as *mut u64) = saved.saved_length;
+    }
 }
 
 #[cfg(test)]
@@ -159,8 +318,18 @@ mod tests {
         assert_eq!(DEFINE_EDITOR_PARTS, 0x1400d0ac0);
         assert_eq!(LOAD_CONSTRUCTOR_OR_EDITOR, 0x1403ef36a);
         assert_eq!(ALL_PARTS_GLOBAL, 0x143a139f0);
+        assert_eq!(CONSTRUCTOR_LIBRARY, 0x1403ef4f8);
+        assert_eq!(BOTTOM_MENU, 0x14020d820);
+        assert_eq!(CLICK_FUNC, 0x14012f120);
+        assert_eq!(CLICK_CALL_SITE, 0x14012d168);
+        assert_eq!(HULL_SLOT, 0x1403bd400);
         for site in DEFINE_EDITOR_PARTS_CALLS {
             assert!(site > 0x1_4000_0000 && site < 0x1_4100_0000, "{site:#x}");
         }
+    }
+
+    #[test]
+    fn the_vanilla_key_fits_in_the_save_buffer() {
+        assert!(VANILLA_KEY.len() + 1 <= 16);
     }
 }
