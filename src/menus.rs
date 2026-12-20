@@ -5,28 +5,26 @@
 //! so the game's own `DrawShipworksScreen` creates a palette cell for it with the button oid's
 //! icon, label and sort position.
 //!
-//! `BottomMenu_` only knows the 14 vanilla `ITEM_*` names. For a custom button the hover hook
+//! `BottomMenu_` only knows the 14 vanilla `ITEM_*` names. For a custom button the hover callback
 //! renames the hovered body's oid to `ITEM_HULL` for one call and points the hull palette slot at
 //! the menu's node, so the game builds its usual flyout from our parts and both are restored
-//! afterwards.
+//! afterwards. The callback only acts in the constructor screen and only for a body that is a
+//! direct child of the constructor library, so a city shop bar may reuse the same oid.
 //!
-//! Click handling follows CCU's approach: the clicked GUI element's linked body (`element+0xbc0`)
-//! is inspected directly and the click is swallowed before `ClickFunc` runs. No body is renamed.
-//! When this mod owns the shared GUI hooks (`gui_hooks.rs`) that check runs in the `ClickFunc`
-//! dispatcher; otherwise it runs in a wrapper around the `call ClickFunc` in `HandleClick`, which
-//! coexists with another mod's `ClickFunc` entry detour (hf_cargo) and any shared GUI host.
-//!
-//! Hooks: `BottomMenu_` is hooked at its function entry (the call site in `mainMap` is owned by
-//! hf_cargo); the fallback click hook wraps the `call ClickFunc` in `HandleClick`.
+//! Click handling follows CCU's approach: the clicked GUI element's linked body
+//! (`element+GUI_LINKED_BODY_OFFSET`) is inspected directly and the click is swallowed before
+//! `ClickFunc` runs. No body is renamed.
+//! The shared GUI host (`gui_hooks.rs`) dispatches this callback when available; the fallback wraps
+//! the `call ClickFunc` site in `HandleClick`.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use patchy::{PatchSession, ReturnType};
 
 use crate::config::CustomMenu;
 use crate::game;
+use crate::gui_hooks;
 
 struct MenuEntry {
     button: String,
@@ -37,22 +35,29 @@ struct MenuEntry {
 static MENUS: Mutex<Vec<MenuEntry>> = Mutex::new(Vec::new());
 
 /// `Gui.gui_l1` link target: the body linked to a GUI element (`INV_SLOT` rows and palette cells).
+#[cfg(feature = "1_151")]
+const GUI_LINKED_BODY_OFFSET: usize = 0xb88;
+#[cfg(not(feature = "1_151"))]
 const GUI_LINKED_BODY_OFFSET: usize = 0xbc0;
-
-/// `BottomMenu_` prologue bytes: `mov rax, rsp; mov [rax+0x18], rbx`.
-const BOTTOM_MENU_STOLEN: [u8; 7] = [0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x18];
-const BOTTOM_MENU_CONTINUATION: usize = game::BOTTOM_MENU + BOTTOM_MENU_STOLEN.len();
-
-/// Entry trampoline stub: `sub rsp,0x28; call [wrapper]; add rsp,0x28; ret`.
-const ENTRY_STUB_SIZE: usize = 25;
-
-/// Callable thunk that replays the `BottomMenu_` prologue and jumps to its continuation.
-static ORIGINAL_BOTTOM_MENU: AtomicUsize = AtomicUsize::new(0);
 
 fn lock() -> MutexGuard<'static, Vec<MenuEntry>> {
     MENUS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Finds a custom menu button only when the caller is in the constructor screen and the body
+/// belongs to the constructor library.
+fn menu_index_for(
+    entries: &[MenuEntry],
+    oid: &str,
+    constructor_mode: bool,
+    in_constructor_library: bool,
+) -> Option<usize> {
+    if !constructor_mode || !in_constructor_library {
+        return None;
+    }
+    entries.iter().position(|entry| entry.button == oid)
 }
 
 /// Destroys every private menu node and forgets the menus.
@@ -154,83 +159,98 @@ pub(crate) fn rebuild(definitions: &[CustomMenu]) {
     *lock() = entries;
 }
 
-/// True when the `BottomMenu_` entry still holds the expected prologue bytes.
-pub(crate) fn bottom_menu_ready() -> bool {
-    // SAFETY: the .text section is always mapped readable while the game runs.
-    let bytes = unsafe { std::slice::from_raw_parts(game::BOTTOM_MENU as *const u8, 7) };
-    bytes == BOTTOM_MENU_STOLEN
+/// Hover callback: intercepts a hovered custom palette button in the constructor screen.
+///
+/// Returns `-1` when the hover is not one of this mod's constructor palette buttons, so the
+/// shared host or fallback trampoline calls the game's own `BottomMenu_` unchanged.
+pub(crate) unsafe extern "C" fn handle_hover(hovered: usize, body: usize) -> i32 {
+    if body == 0 || !game::is_constructor_mode() {
+        return -1;
+    }
+
+    let body_ptr = body as *mut c_void;
+    // SAFETY: `body` is the live hovered body.
+    if !unsafe { game::constructor_contains_body(body_ptr) } {
+        return -1;
+    }
+    let Some(oid) = (unsafe { game::oid_of(body_ptr) }) else {
+        return -1;
+    };
+
+    let node = {
+        let mut entries = lock();
+        let Some(index) = menu_index_for(&entries, &oid, true, true) else {
+            return -1;
+        };
+        let entry = &mut entries[index];
+        if !entry.opened {
+            entry.opened = true;
+            log::info!(
+                "hf_shipworks_extended: opened custom menu \"{}\"",
+                entry.button
+            );
+        }
+        entry.node
+    };
+
+    // SAFETY: `body` is the live hovered palette body.
+    let Some(saved) = (unsafe { game::rename_oid_to_hull(body_ptr) }) else {
+        log::warn!(
+            "hf_shipworks_extended: custom menu button \"{oid}\" has an unusable body; falling \
+             back to the game"
+        );
+        return -1;
+    };
+
+    // SAFETY: the hull slot is one of the 14 fixed palette globals.
+    let saved_hull = unsafe { *(game::HULL_SLOT as *const usize) };
+    unsafe {
+        *(game::HULL_SLOT as *mut usize) = node;
+    }
+
+    let result = unsafe { gui_hooks::call_original(hovered, body) };
+
+    unsafe {
+        *(game::HULL_SLOT as *mut usize) = saved_hull;
+    }
+    // SAFETY: `saved` belongs to `body`, which is still alive.
+    unsafe { game::restore_oid(saved) };
+
+    i32::from(result)
 }
 
-/// True when the clicked GUI element belongs to one of this mod's custom palette buttons.
-///
-/// Follows CCU's click callback shape: `gui` is the clicked element (arg 2 of `ClickFunc`), and
-/// its linked body sits at `gui + 0xbc0`. Returning `true` swallows the click.
-pub(crate) fn consume_click(_ctx: usize, gui: usize, _button: usize, _id: usize) -> bool {
-    if gui == 0 {
+/// Click callback: true when the clicked GUI element belongs to one of this mod's custom palette
+/// buttons in the constructor screen, so the click is swallowed.
+pub(crate) unsafe extern "C" fn consume_click(
+    _ctx: usize,
+    gui: usize,
+    _button: usize,
+    _id: usize,
+) -> bool {
+    if gui == 0 || !game::is_constructor_mode() {
         return false;
     }
 
     // SAFETY: `gui` is the live clicked GUI element handed to ClickFunc on the game thread.
     let body = unsafe { *((gui as *const u8).add(GUI_LINKED_BODY_OFFSET) as *const *mut c_void) };
+    if body.is_null() {
+        return false;
+    }
+    // SAFETY: `body` is the clicked element's linked body; constructor membership rejects a
+    // shop or inventory row that happens to reuse the same oid.
+    if !unsafe { game::constructor_contains_body(body) } {
+        return false;
+    }
     let Some(oid) = (unsafe { game::oid_of(body) }) else {
         return false;
     };
 
     let entries = lock();
-    entries.iter().any(|entry| entry.button == oid)
+    menu_index_for(&entries, &oid, true, true).is_some()
 }
 
-/// Builds an entry trampoline: the stub at offset 0 calls `wrapper`, and the thunk at
-/// `ENTRY_STUB_SIZE` replays `stolen` and jumps to `continuation`.
-fn entry_trampoline(wrapper: usize, stolen: &[u8], continuation: usize) -> Vec<u8> {
-    let mut code = Vec::with_capacity(ENTRY_STUB_SIZE + stolen.len() + 14);
-
-    // SUB RSP,0x28 (shadow space + 16-byte alignment); CALL [RIP+2]; JMP +8; <wrapper>.
-    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
-    code.extend_from_slice(&[0xFF, 0x15, 0x02, 0x00, 0x00, 0x00, 0xEB, 0x08]);
-    code.extend_from_slice(&(wrapper as u64).to_le_bytes());
-
-    // ADD RSP,0x28; RET.
-    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
-    debug_assert_eq!(code.len(), ENTRY_STUB_SIZE);
-
-    code.extend_from_slice(stolen);
-    // JMP [RIP+0]; <continuation>.
-    code.extend_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]);
-    code.extend_from_slice(&(continuation as u64).to_le_bytes());
-    code
-}
-
-/// Prepares the `BottomMenu_` entry hook in the shared patch session.
-pub(crate) fn prepare_hover_hook(session: &mut PatchSession) -> Result<(), String> {
-    let trampoline = entry_trampoline(
-        detour_bottom_menu as *const () as usize,
-        &BOTTOM_MENU_STOLEN,
-        BOTTOM_MENU_CONTINUATION,
-    );
-    let size = trampoline.len();
-
-    // SAFETY: `game::BOTTOM_MENU` is the verified 1.163 entry; the stolen prologue bytes are
-    // complete instructions and the trampoline preserves argument registers and return value.
-    let patch = unsafe {
-        session.detour_with(
-            game::BOTTOM_MENU,
-            BOTTOM_MENU_STOLEN.len(),
-            size,
-            move |_| Ok(trampoline.clone()),
-        )
-    }
-    .map_err(|error| format!("hover hook not prepared: {error}"))?;
-
-    let base = patch
-        .trampoline_address()
-        .ok_or_else(|| "hover hook has no trampoline".to_owned())?;
-    ORIGINAL_BOTTOM_MENU.store(base + ENTRY_STUB_SIZE, Ordering::Relaxed);
-    Ok(())
-}
-
-/// Prepares the fallback click guard at the `call ClickFunc` in `HandleClick`, used when the
-/// shared GUI host seams are owned by another mod.
+/// Prepares the fallback click guard at the `call ClickFunc` in `HandleClick`, used only when the
+/// shared GUI host seams are owned by an incompatible mod.
 pub(crate) fn prepare_click_fallback_hook(session: &mut PatchSession) -> Result<(), String> {
     // SAFETY: the call site is the five-byte `call ClickFunc` in `HandleClick`; `detour_click`
     // keeps the site's arguments and `ClickFunc`'s caller ignores its return value.
@@ -247,66 +267,10 @@ pub(crate) fn prepare_click_fallback_hook(session: &mut PatchSession) -> Result<
     Ok(())
 }
 
-/// Replacement for the `BottomMenu_` entry. Returns the original function's bool result.
-unsafe extern "C" fn detour_bottom_menu(hovered: usize, body: usize) -> u8 {
-    let thunk = ORIGINAL_BOTTOM_MENU.load(Ordering::Relaxed);
-    let original: unsafe extern "system" fn(usize, usize) -> u8 =
-        unsafe { std::mem::transmute(thunk) };
-
-    let Some(oid) = (unsafe { game::oid_of(body as *mut c_void) }) else {
-        return unsafe { original(hovered, body) };
-    };
-
-    let node = {
-        let mut entries = lock();
-        match entries.iter_mut().find(|entry| entry.button == oid) {
-            Some(entry) => {
-                if !entry.opened {
-                    entry.opened = true;
-                    log::info!(
-                        "hf_shipworks_extended: opened custom menu \"{}\"",
-                        entry.button
-                    );
-                }
-                Some(entry.node)
-            }
-            None => None,
-        }
-    };
-    let Some(node) = node else {
-        return unsafe { original(hovered, body) };
-    };
-
-    // SAFETY: `body` is the live hovered palette body.
-    let Some(saved) = (unsafe { game::rename_oid_to_hull(body as *mut c_void) }) else {
-        log::warn!(
-            "hf_shipworks_extended: custom menu button \"{oid}\" has an unusable body; falling \
-             back to the game"
-        );
-        return unsafe { original(hovered, body) };
-    };
-
-    // SAFETY: the hull slot is one of the 14 fixed palette globals.
-    let saved_hull = unsafe { *(game::HULL_SLOT as *const usize) };
-    unsafe {
-        *(game::HULL_SLOT as *mut usize) = node;
-    }
-
-    let result = unsafe { original(hovered, body) };
-
-    unsafe {
-        *(game::HULL_SLOT as *mut usize) = saved_hull;
-    }
-    // SAFETY: `saved` belongs to `body`, which is still alive.
-    unsafe { game::restore_oid(saved) };
-
-    result
-}
-
 /// Fallback click wrapper around `call ClickFunc`: swallows clicks on custom palette buttons and
 /// forwards everything else to `ClickFunc` (including another mod's entry detour).
 unsafe extern "C" fn detour_click(context: usize, gui: usize, button: u32, value: f32) {
-    if consume_click(context, gui, button as usize, value.to_bits() as usize) {
+    if unsafe { consume_click(context, gui, button as usize, value.to_bits() as usize) } {
         return;
     }
 
@@ -320,26 +284,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_entry_trampoline_puts_the_thunk_right_after_the_stub() {
-        let stolen = [0xAAu8; 7];
-        let code = entry_trampoline(0x1122_3344_5566_7788, &stolen, 0x1_4020_d827);
+    fn custom_menu_matching_requires_constructor_mode_and_the_constructor_library() {
+        let entries = [MenuEntry {
+            button: "ITEM_PAPERS".to_owned(),
+            node: 0x1_0000,
+            opened: false,
+        }];
 
-        assert_eq!(&code[..4], &[0x48, 0x83, 0xEC, 0x28]);
-        assert_eq!(&code[20..25], &[0x48, 0x83, 0xC4, 0x28, 0xC3]);
-        assert_eq!(code.len(), ENTRY_STUB_SIZE + stolen.len() + 14);
-        assert_eq!(&code[ENTRY_STUB_SIZE..ENTRY_STUB_SIZE + 7], &stolen);
-        assert_eq!(
-            &code[ENTRY_STUB_SIZE + 7..ENTRY_STUB_SIZE + 13],
-            &[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]
-        );
-        assert_eq!(
-            u64::from_le_bytes(code[ENTRY_STUB_SIZE + 13..].try_into().unwrap()),
-            0x1_4020_d827
-        );
+        assert_eq!(menu_index_for(&entries, "ITEM_PAPERS", true, true), Some(0));
+        assert_eq!(menu_index_for(&entries, "ITEM_PAPERS", false, true), None);
+        assert_eq!(menu_index_for(&entries, "ITEM_PAPERS", true, false), None);
+        assert_eq!(menu_index_for(&entries, "ITEM_OTHER", true, true), None);
     }
 
     #[test]
     fn a_null_element_is_never_consumed() {
-        assert!(!consume_click(0, 0, 1, 0));
+        assert!(!unsafe { consume_click(0, 0, 1, 0) });
+    }
+
+    #[test]
+    fn the_linked_body_offset_matches_the_compiled_image() {
+        #[cfg(feature = "1_151")]
+        assert_eq!(GUI_LINKED_BODY_OFFSET, 0xb88);
+        #[cfg(not(feature = "1_151"))]
+        assert_eq!(GUI_LINKED_BODY_OFFSET, 0xbc0);
     }
 }

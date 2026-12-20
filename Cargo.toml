@@ -1,14 +1,19 @@
 [package]
 name = "hf-shipworks-extended"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "HighFleet (Steam 1.163): adds parts to the shipworks palettes from Modloader/config/Shipworks.json."
+description = "HighFleet (Steam 1.163 and 1.151): adds parts to the shipworks palettes from Modloader/config/Shipworks.json."
 license = "MIT"
 repository = "https://github.com/Duumvir-hf/hf_shipworks_extended"
 
 [lib]
 name = "hf_shipworks_extended"
 crate-type = ["cdylib"]
+
+[features]
+default = ["1_163"]
+1_151 = []
+1_163 = []
 
 [dependencies]
 highfleet-mod-api = { git = "https://github.com/logdot/Highfleet-Modloader.git", tag = "v4.0.0" }

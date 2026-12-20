@@ -1,4 +1,4 @@
-//! HighFleet Steam 1.163 - **shipworks extended**.
+//! HighFleet Steam 1.163 / 1.151 - **shipworks extended**.
 //!
 //! Lets the constructor screen's 14 part palettes be extended or replaced from
 //! `Modloader/config/Shipworks.json`, and adds custom palette menus from the same file.
@@ -7,9 +7,17 @@
 //! `call DefineEditorParts` sites and, for the constructor screen only, appends the configured
 //! parts to each palette that keeps its vanilla parts, or replaces a palette with a fresh node
 //! when its vanilla flag is off. Custom menus are built as private nodes and injected as palette
-//! buttons into the in-memory constructor library; hover and click are wrapped at the
-//! `BottomMenu_`/`ClickFunc` call sites, and the palette row is widened past its default cell
-//! count. The config is re-read on every shipworks entry.
+//! buttons into the in-memory constructor library; hover and click run as callbacks of the shared
+//! GUI host (`gui_hooks.rs`, or its legacy hover/click fallbacks), and the palette row is widened
+//! past its default cell count. The config is re-read on every shipworks entry.
+//!
+//! The target executable is selected at compile time: the default `1_163` feature builds for
+//! Steam 1.163, and `--no-default-features --features 1_151` builds for Steam 1.151.
+
+#[cfg(all(feature = "1_151", feature = "1_163"))]
+compile_error!("select at most one of the `1_151` and `1_163` features");
+#[cfg(not(any(feature = "1_151", feature = "1_163")))]
+compile_error!("select the `1_163` (default) or `1_151` feature");
 
 highfleet_mod_api::export_logger!();
 
@@ -29,6 +37,13 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 
 const IMAGE_BASE: usize = 0x1_4000_0000;
 const _: () = assert!(IMAGE_BASE == 0x140000000);
+
+/// The game version this DLL was compiled for.
+const TARGET_VERSION: &str = if cfg!(feature = "1_151") {
+    "Steam 1.151"
+} else {
+    "Steam 1.163"
+};
 
 static SUPPORTED_VERSION: AtomicBool = AtomicBool::new(false);
 /// True only when the loader named a *different* known version.
@@ -137,10 +152,9 @@ fn call_resolves_to(site: usize, target: usize) -> bool {
 /// the same short retry window the other mods use.
 fn wait_for_call_sites() -> Result<(), String> {
     let all_ready = || {
-        menus::bottom_menu_ready()
-            && game::DEFINE_EDITOR_PARTS_CALLS
-                .iter()
-                .all(|&site| call_resolves_to(site, game::DEFINE_EDITOR_PARTS))
+        game::DEFINE_EDITOR_PARTS_CALLS
+            .iter()
+            .all(|&site| call_resolves_to(site, game::DEFINE_EDITOR_PARTS))
     };
 
     for attempt in 0..=20 {
@@ -157,16 +171,38 @@ fn wait_for_call_sites() -> Result<(), String> {
         if !call_resolves_to(site, game::DEFINE_EDITOR_PARTS) {
             return Err(format!(
                 "the call at {site:#x} does not resolve to DefineEditorParts {:#x}; this is not \
-                 the Steam 1.163 image",
+                 the {TARGET_VERSION} image",
                 game::DEFINE_EDITOR_PARTS
             ));
         }
     }
-    Err(format!(
-        "the entry bytes at BottomMenu_ {:#x} do not match the Steam 1.163 image",
-        game::BOTTOM_MENU
-    ))
+    Ok(())
 }
+
+/// Waits for the unpacker, then reports whether all shared GUI seams are still vanilla.
+fn wait_for_shared_seams() -> bool {
+    for attempt in 0..=20 {
+        if gui_hooks::seams_are_pristine() {
+            if attempt > 0 {
+                log::info!(
+                    "hf_shipworks_extended: shared GUI seams decoded after {attempt} retr(ies)"
+                );
+            }
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+#[derive(Clone, Copy)]
+enum GuiPlan {
+    Owner,
+    Join(gui_hooks::HostRef),
+    Legacy,
+}
+
+unsafe extern "C" fn noop_tick() {}
 
 #[no_mangle]
 unsafe extern "C" fn version(version: *const std::ffi::c_char) -> bool {
@@ -179,7 +215,7 @@ unsafe extern "C" fn version(version: *const std::ffi::c_char) -> bool {
             .into_owned()
     };
 
-    let supported = name == "Steam 1.163";
+    let supported = name == TARGET_VERSION;
     let unknown = name.is_empty() || name.eq_ignore_ascii_case("unknown");
     SUPPORTED_VERSION.store(supported, Ordering::Relaxed);
     KNOWN_OTHER_VERSION.store(!supported && !unknown, Ordering::Relaxed);
@@ -194,14 +230,15 @@ unsafe extern "C" fn init() -> bool {
 
     let supported = SUPPORTED_VERSION.load(Ordering::Relaxed);
     log::info!(
-        "hf_shipworks_extended v{}: image base {image_base:#x}, version {}",
+        "hf_shipworks_extended v{}: image base {image_base:#x}, version {} (built for \
+         {TARGET_VERSION})",
         env!("CARGO_PKG_VERSION"),
         if supported {
-            "Steam 1.163"
+            TARGET_VERSION
         } else if KNOWN_OTHER_VERSION.load(Ordering::Relaxed) {
             "a different known version"
         } else {
-            "unreported (assuming Steam 1.163)"
+            "unreported"
         }
     );
 
@@ -214,7 +251,7 @@ unsafe extern "C" fn init() -> bool {
     if !supported {
         log::warn!(
             "hf_shipworks_extended: the Modloader could not identify the executable; continuing \
-             with the compiled Steam 1.163 addresses"
+             with the compiled {TARGET_VERSION} addresses"
         );
     }
     if image_base != IMAGE_BASE {
@@ -232,6 +269,20 @@ unsafe extern "C" fn init() -> bool {
         log::error!("hf_shipworks_extended: not installed: {error}");
         return false;
     }
+
+    let existing_host = match gui_hooks::find_host() {
+        Ok(host) => host,
+        Err(error) => {
+            log::warn!("hf_shipworks_extended: {error}");
+            None
+        }
+    };
+    let gui_plan = match existing_host {
+        Some(host @ gui_hooks::HostRef::V2(_)) => GuiPlan::Join(host),
+        Some(gui_hooks::HostRef::V1(_)) => GuiPlan::Legacy,
+        None if wait_for_shared_seams() => GuiPlan::Owner,
+        None => GuiPlan::Legacy,
+    };
 
     let mut session = PatchSession::new();
 
@@ -258,30 +309,32 @@ unsafe extern "C" fn init() -> bool {
         }
     }
 
-    // Custom menus: hover flyout on the BottomMenu_ entry.
-    if let Err(error) = menus::prepare_hover_hook(&mut session) {
-        log::error!("hf_shipworks_extended: {error}");
-        return false;
-    }
-
-    // Custom menus: click guard. Prefer the shared GUI hook protocol adapted from mxtrnhf's CCU
-    // branch when nothing else owns those seams; otherwise wrap the call site in HandleClick.
-    let shared_owner = match gui_hooks::existing_owner() {
-        Ok(owner) => owner,
-        Err(error) => {
-            log::warn!("hf_shipworks_extended: {error}; using the HandleClick call site");
-            None
+    // Custom menus: hover and click dispatch through the shared GUI host when possible.
+    match gui_plan {
+        GuiPlan::Owner => {
+            if let Err(error) = unsafe { gui_hooks::stage_owner(&mut session) } {
+                log::error!("hf_shipworks_extended: {error}");
+                return false;
+            }
         }
-    };
-    let becomes_owner = shared_owner.is_none() && gui_hooks::seams_are_pristine();
-    if becomes_owner {
-        if let Err(error) = gui_hooks::stage(&mut session) {
-            log::error!("hf_shipworks_extended: {error}");
-            return false;
+        GuiPlan::Join(_) => {}
+        GuiPlan::Legacy => {
+            if !gui_hooks::bottom_menu_ready() {
+                log::error!(
+                    "hf_shipworks_extended: the hover entry is already hooked by a mod that does \
+                     not export the v2 shared GUI host; not installed"
+                );
+                return false;
+            }
+            if let Err(error) = unsafe { gui_hooks::stage_hover_only(&mut session) } {
+                log::error!("hf_shipworks_extended: {error}");
+                return false;
+            }
+            if let Err(error) = menus::prepare_click_fallback_hook(&mut session) {
+                log::error!("hf_shipworks_extended: {error}");
+                return false;
+            }
         }
-    } else if let Err(error) = menus::prepare_click_fallback_hook(&mut session) {
-        log::error!("hf_shipworks_extended: {error}");
-        return false;
     }
 
     // Palette row widening: the ObjectList layout virtual is a plain data pointer in the vtable.
@@ -301,24 +354,45 @@ unsafe extern "C" fn init() -> bool {
     // SAFETY: every site was verified above and the session installs them as one batch.
     match unsafe { session.install_permanently() } {
         Ok(()) => {
-            INSTALLED.store(true, Ordering::Relaxed);
-            if becomes_owner {
-                gui_hooks::mark_owner();
-                log::info!(
-                    "hf_shipworks_extended: shared GUI host installed ClickFunc and \
-                     SomethingInputTask; click guard runs in the shared dispatcher"
-                );
-            } else if shared_owner.is_some() {
-                log::info!(
-                    "hf_shipworks_extended: shared GUI host already present; click guard uses the \
-                     HandleClick call site"
-                );
-            } else {
-                log::info!(
-                    "hf_shipworks_extended: ClickFunc entry is already hooked; click guard uses \
-                     the HandleClick call site"
-                );
+            let callbacks = gui_hooks::Callbacks {
+                tick: noop_tick,
+                click: menus::consume_click,
+                swap_mask: None,
+            };
+            let activation = match gui_plan {
+                GuiPlan::Owner => {
+                    gui_hooks::mark_owner();
+                    gui_hooks::register_local(
+                        gui_hooks::SHIPWORKS,
+                        callbacks,
+                        Some(menus::handle_hover),
+                    )
+                    .map(|()| {
+                        "shared GUI host v2 installed ClickFunc, SomethingInputTask and the hover \
+                         entry; custom menu hooks run in the shared dispatcher"
+                    })
+                }
+                GuiPlan::Join(host) => gui_hooks::register_with(
+                    host,
+                    gui_hooks::SHIPWORKS,
+                    callbacks,
+                    Some(menus::handle_hover),
+                )
+                .map(|()| {
+                    "joined the existing shared GUI host; custom menu hooks run in its dispatcher"
+                }),
+                GuiPlan::Legacy => gui_hooks::register_local(
+                    gui_hooks::SHIPWORKS,
+                    callbacks,
+                    Some(menus::handle_hover),
+                )
+                .map(|()| "legacy GUI hooks: hover entry and HandleClick click guard"),
+            };
+            if let Err(error) = activation {
+                log::error!("hf_shipworks_extended: {error}");
+                return false;
             }
+            INSTALLED.store(true, Ordering::Relaxed);
             log::info!(
                 "hf_shipworks_extended: installed: {} DefineEditorParts call site(s), hover, \
                  click, and row layout; part lists and custom menus come from {}",
@@ -339,7 +413,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_image_base_is_the_1163_one() {
+    fn the_image_base_is_the_shared_one() {
         assert_eq!(IMAGE_BASE, 0x140000000);
+    }
+
+    #[test]
+    fn the_target_version_matches_the_compiled_feature() {
+        #[cfg(feature = "1_151")]
+        assert_eq!(TARGET_VERSION, "Steam 1.151");
+        #[cfg(not(feature = "1_151"))]
+        assert_eq!(TARGET_VERSION, "Steam 1.163");
     }
 }

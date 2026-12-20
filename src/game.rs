@@ -1,42 +1,80 @@
 //! The handful of game addresses and wrappers the part loader and custom menus need.
 //!
-//! All addresses are RVAs in the Steam 1.163 executable (image base `0x140000000`).
+//! Addresses are RVAs in the Steam executable (image base `0x140000000`), selected at compile time
+//! by the `1_151` / `1_163` feature.
 //! The definitions of the 14 palettes themselves come from `palettes.rs`.
 
 use std::ffi::{c_char, c_void, CString};
 use std::ptr;
 
 /// `DefineEditorParts` — destroys and rebuilds the 14 editor palettes from `ALL_PARTS`.
+#[cfg(feature = "1_151")]
+pub(crate) const DEFINE_EDITOR_PARTS: usize = 0x1_400c_bbb0;
+#[cfg(not(feature = "1_151"))]
 pub(crate) const DEFINE_EDITOR_PARTS: usize = 0x1_400d_0ac0;
 
-/// Every `call DefineEditorParts` in the 1.163 image.
+/// Every `call DefineEditorParts` in the compiled image.
+#[cfg(feature = "1_151")]
+pub(crate) const DEFINE_EDITOR_PARTS_CALLS: [usize; 4] =
+    [0x1_400b_ae94, 0x1_400b_b16e, 0x1_400b_b18b, 0x1_4024_eed2];
+#[cfg(not(feature = "1_151"))]
 pub(crate) const DEFINE_EDITOR_PARTS_CALLS: [usize; 4] =
     [0x1_400b_effa, 0x1_400b_f2ef, 0x1_400b_fbdc, 0x1_4027_0be2];
 
 /// `LOAD_CONSTRUCTOR_OR_EDITOR`: non-zero while the constructor screen is being built.
+#[cfg(feature = "1_151")]
+const LOAD_CONSTRUCTOR_OR_EDITOR: usize = 0x1_403a_c96a;
+#[cfg(not(feature = "1_151"))]
 const LOAD_CONSTRUCTOR_OR_EDITOR: usize = 0x1_403e_f36a;
 
 /// `PARTS_CONSTRUCTOR_SERIA`: the constructor row's library node global.
+#[cfg(feature = "1_151")]
+const CONSTRUCTOR_LIBRARY: usize = 0x1_403a_cad8;
+#[cfg(not(feature = "1_151"))]
 const CONSTRUCTOR_LIBRARY: usize = 0x1_403e_f4f8;
 
 /// Global holding the `Node*` of `ALL_PARTS` (the campaign copy of `parts.seria`).
+#[cfg(feature = "1_151")]
+const ALL_PARTS_GLOBAL: usize = 0x1_4394_2568;
+#[cfg(not(feature = "1_151"))]
 const ALL_PARTS_GLOBAL: usize = 0x1_43a_139f0;
 
-/// `BottomMenu_(hovered element, hovered body) -> bool` (the hover flyout).
-pub(crate) const BOTTOM_MENU: usize = 0x1_4020_d820;
-
 /// `ClickFunc(context, gui, button, value)` (contains the 14-name palette guard).
+#[cfg(feature = "1_151")]
+pub(crate) const CLICK_FUNC: usize = 0x1_4012_61d0;
+#[cfg(not(feature = "1_151"))]
 pub(crate) const CLICK_FUNC: usize = 0x1_4012_f120;
 /// The `call ClickFunc` in `HandleClick`.
+#[cfg(feature = "1_151")]
+pub(crate) const CLICK_CALL_SITE: usize = 0x1_4012_4415;
+#[cfg(not(feature = "1_151"))]
 pub(crate) const CLICK_CALL_SITE: usize = 0x1_4012_d168;
 
 /// `EditorLibraryHull`; the palette slot temporarily repointed for a custom flyout.
+#[cfg(feature = "1_151")]
+pub(crate) const HULL_SLOT: usize = 0x1_4038_d420;
+#[cfg(not(feature = "1_151"))]
 pub(crate) const HULL_SLOT: usize = 0x1_403b_d400;
 
+#[cfg(feature = "1_151")]
+const NEW: usize = 0x1_4030_9078;
+#[cfg(not(feature = "1_151"))]
 const NEW: usize = 0x1_4033_4094;
+#[cfg(feature = "1_151")]
+const NODE_CONSTRUCTOR: usize = 0x1_4025_cf50;
+#[cfg(not(feature = "1_151"))]
 const NODE_CONSTRUCTOR: usize = 0x1_4027_f200;
+#[cfg(feature = "1_151")]
+const COPY_STRING: usize = 0x1_4000_51c0;
+#[cfg(not(feature = "1_151"))]
 const COPY_STRING: usize = 0x1_4000_56e0;
+#[cfg(feature = "1_151")]
+const SET_LINK: usize = 0x1_4018_7120;
+#[cfg(not(feature = "1_151"))]
 const SET_LINK: usize = 0x1_4019_4de0;
+#[cfg(feature = "1_151")]
+const DEFINE_PART: usize = 0x1_401f_de40;
+#[cfg(not(feature = "1_151"))]
 const DEFINE_PART: usize = 0x1_4021_b190;
 
 const NODE_SIZE: usize = 0x128;
@@ -49,7 +87,10 @@ const DESTROY_VTABLE_OFFSET: usize = 0x48;
 const CHILD_LIST_OFFSET: usize = 0x100;
 /// Child-list entry payload (the body pointer).
 const CHILD_PAYLOAD_OFFSET: usize = 0x10;
-/// Per-part stock count inside a cloned body.
+/// Per-part stock count inside a cloned body (1.151 Body is 0x38 bytes shorter than 1.163).
+#[cfg(feature = "1_151")]
+const COUNT_OFFSET: usize = 0x798;
+#[cfg(not(feature = "1_151"))]
 const COUNT_OFFSET: usize = 0x7a8;
 const UNLIMITED: i32 = 999;
 
@@ -176,7 +217,7 @@ pub(crate) unsafe fn define_part_in(
         return Err("no such part id".to_owned());
     }
 
-    // SAFETY: `definePart` returned a freshly cloned Body; +0x7a8 is its stock count.
+    // SAFETY: `definePart` returned a freshly cloned Body; `COUNT_OFFSET` is its stock count.
     unsafe {
         *((clone as *mut u8).add(COUNT_OFFSET) as *mut i32) = UNLIMITED;
     }
@@ -208,6 +249,17 @@ pub(crate) unsafe fn constructor_children() -> Vec<*mut c_void> {
         entry = unsafe { *(entry as *const *mut c_void) };
     }
     children
+}
+
+/// True when `body` is one of the constructor row's direct child bodies.
+///
+/// Palette buttons and shop/inventory rows can reuse the same oid; only the constructor library
+/// owns the custom palette buttons this mod handles.
+pub(crate) unsafe fn constructor_contains_body(body: *mut c_void) -> bool {
+    !body.is_null()
+        && unsafe { constructor_children() }
+            .iter()
+            .any(|&child| child == body)
 }
 
 struct NameParts {
@@ -313,16 +365,53 @@ pub(crate) unsafe fn restore_oid(saved: SavedOid) {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "1_151")]
+    #[test]
+    fn all_addresses_are_in_the_151_image() {
+        assert_eq!(DEFINE_EDITOR_PARTS, 0x1400cbbb0);
+        assert_eq!(
+            DEFINE_EDITOR_PARTS_CALLS,
+            [0x1400bae94, 0x1400bb16e, 0x1400bb18b, 0x14024eed2]
+        );
+        assert_eq!(LOAD_CONSTRUCTOR_OR_EDITOR, 0x1403ac96a);
+        assert_eq!(ALL_PARTS_GLOBAL, 0x143942568);
+        assert_eq!(CONSTRUCTOR_LIBRARY, 0x1403acad8);
+        assert_eq!(CLICK_FUNC, 0x1401261d0);
+        assert_eq!(CLICK_CALL_SITE, 0x140124415);
+        assert_eq!(HULL_SLOT, 0x14038d420);
+        assert_eq!(CLICK_FUNC - CLICK_CALL_SITE, 0x1dbb);
+        assert_eq!(NEW, 0x140309078);
+        assert_eq!(NODE_CONSTRUCTOR, 0x14025cf50);
+        assert_eq!(COPY_STRING, 0x1400051c0);
+        assert_eq!(SET_LINK, 0x140187120);
+        assert_eq!(DEFINE_PART, 0x1401fde40);
+        assert_eq!(COUNT_OFFSET, 0x798);
+        for site in DEFINE_EDITOR_PARTS_CALLS {
+            assert!(site > 0x1_4000_0000 && site < 0x1_4100_0000, "{site:#x}");
+        }
+    }
+
+    #[cfg(not(feature = "1_151"))]
     #[test]
     fn all_addresses_are_in_the_163_image() {
         assert_eq!(DEFINE_EDITOR_PARTS, 0x1400d0ac0);
+        assert_eq!(
+            DEFINE_EDITOR_PARTS_CALLS,
+            [0x1400beffa, 0x1400bf2ef, 0x1400bfbdc, 0x140270be2]
+        );
         assert_eq!(LOAD_CONSTRUCTOR_OR_EDITOR, 0x1403ef36a);
         assert_eq!(ALL_PARTS_GLOBAL, 0x143a139f0);
         assert_eq!(CONSTRUCTOR_LIBRARY, 0x1403ef4f8);
-        assert_eq!(BOTTOM_MENU, 0x14020d820);
         assert_eq!(CLICK_FUNC, 0x14012f120);
         assert_eq!(CLICK_CALL_SITE, 0x14012d168);
         assert_eq!(HULL_SLOT, 0x1403bd400);
+        assert_eq!(CLICK_FUNC - CLICK_CALL_SITE, 0x1fb8);
+        assert_eq!(NEW, 0x140334094);
+        assert_eq!(NODE_CONSTRUCTOR, 0x14027f200);
+        assert_eq!(COPY_STRING, 0x1400056e0);
+        assert_eq!(SET_LINK, 0x140194de0);
+        assert_eq!(DEFINE_PART, 0x14021b190);
+        assert_eq!(COUNT_OFFSET, 0x7a8);
         for site in DEFINE_EDITOR_PARTS_CALLS {
             assert!(site > 0x1_4000_0000 && site < 0x1_4100_0000, "{site:#x}");
         }
