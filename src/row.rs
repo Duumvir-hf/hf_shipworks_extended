@@ -64,6 +64,16 @@ mod offsets {
     pub(super) const CELL_GUI_OFFSET: usize = 8;
 }
 
+/// True only for the constructor screen's palette row.
+///
+/// `0x1403ef4f8` points at whichever editor library the current mode loaded: the constructor
+/// palette row owns `constructor.seria` only while `LOAD_CONSTRUCTOR_OR_EDITOR` is non-zero.
+/// In the extended editor the global points at `parts.seria`, so the same owner check would
+/// mistake the LIBRARY grid for the palette row and widen its extent past the panel.
+fn palette_row_owner_matches(constructor_mode: bool, owner: usize, library: usize) -> bool {
+    constructor_mode && owner != 0 && owner == library
+}
+
 static ROW_FITTED: AtomicBool = AtomicBool::new(false);
 
 /// Allows the row to be measured and widened again on the next screen build.
@@ -81,7 +91,11 @@ unsafe fn fit_palette_row(element: *mut c_void) {
     let owner = unsafe { *(base.add(offsets::OWNER_TARGET) as *const *mut c_void) };
     // SAFETY: the constructor library is loaded before the screen is drawn.
     let constructor = unsafe { crate::game::constructor_library_node() };
-    if owner.is_null() || owner != constructor {
+    if !palette_row_owner_matches(
+        crate::game::is_constructor_mode(),
+        owner as usize,
+        constructor as usize,
+    ) {
         return;
     }
 
@@ -151,6 +165,14 @@ pub(crate) unsafe extern "C" fn detour_layout(element: *mut c_void) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_extended_editor_library_is_not_the_constructor_palette_row() {
+        assert!(palette_row_owner_matches(true, 0x1000, 0x1000));
+        assert!(!palette_row_owner_matches(false, 0x1000, 0x1000));
+        assert!(!palette_row_owner_matches(true, 0, 0x1000));
+        assert!(!palette_row_owner_matches(true, 0x2000, 0x1000));
+    }
 
     #[test]
     fn the_row_hook_targets_the_compiled_images_object_list() {

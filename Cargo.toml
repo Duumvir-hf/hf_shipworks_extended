@@ -1,6 +1,6 @@
 [package]
 name = "hf-shipworks-extended"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "HighFleet (Steam 1.163 and 1.151): adds parts to the shipworks palettes from Modloader/config/Shipworks.json."
 license = "MIT"
